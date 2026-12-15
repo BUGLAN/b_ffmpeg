@@ -1,0 +1,114 @@
+# 编镜坊自带的 Windows x64 FFmpeg 9.1（ffmpeg.exe、ffprobe.exe），并在 Windows 上验证。
+# 照搬 BtbN/FFmpeg-Builds 的 win64 gpl 静态构建（固定提交、固定构建镜像），和原样不同的只有：
+#   1. FFmpeg 源码用 n9.1 标签，打上 patches/ 里 master 的两个 AAC 编码器提交（和 macOS 那份一样）；
+#   2. windows/btbn-build.patch：build.sh 允许固定镜像（IMAGE_OVERRIDE）、把补丁目录挂进容器打到源码上。
+# BtbN 的 9.1 变体只是把源码分支换成 release/9.1，依赖和 configure 与 win64-gpl 镜像一样
+# （它的依赖脚本按版本号区分的条件都不超过 9.0），所以直接用公开的 win64-gpl 镜像。
+# 产物只作为 Actions 的 artifact 上传；发 Release 由人在本机核对后用 gh 做。
+name: windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: 构建修订号（ffmpeg-9.1-<rev>）
+        required: true
+        default: r1
+
+env:
+  FFMPEG_TAG: n9.1
+  BTBN_COMMIT: 0b392d468c422feddf541738819e53fcc5a857c4
+  BTBN_IMAGE: ghcr.io/btbn/ffmpeg-builds/win64-gpl@sha256:888d998d2eefb03ee924e120bd1c1f5061037037266309fbe71d854de2b630d6
+  PATCH_SHA256: |
+    b15952fedd7967a5eecd2b20818e562cac84e124dfab1868bf18849ddb412738  0001-avcodec-aacenc-use-the-right-element-type-when-restoring.patch
+    0a99f76b527310b9d1309525d3ba05fb7c715a2f9630b7ef9b89614408406409  0002-avcodec-aacenc-bound-the-frame-re-encode-loop.patch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: 校验补丁
+        run: cd patches && printf '%s\n' "$PATCH_SHA256" | sed '/^$/d' | sha256sum -c -
+      - name: 取 BtbN/FFmpeg-Builds
+        run: |
+          git init -q btbn
+          git -C btbn remote add origin https://github.com/BtbN/FFmpeg-Builds.git
+          git -C btbn fetch -q --depth 1 origin "$BTBN_COMMIT"
+          git -C btbn checkout -q FETCH_HEAD
+          git -C btbn apply --verbose "$GITHUB_WORKSPACE/windows/btbn-build.patch"
+      - name: 清磁盘
+        run: ./btbn/util/free_disk_space.sh
+      - name: 编 FFmpeg
+        run: |
+          cd btbn
+          GITHUB_REPOSITORY=btbn/ffmpeg-builds \
+          IMAGE_OVERRIDE="$BTBN_IMAGE" \
+          GIT_BRANCH_OVERRIDE="$FFMPEG_TAG" \
+          FFBUILD_PATCHES="$GITHUB_WORKSPACE/patches" \
+            ./build.sh win64 gpl
+      - name: 打包
+        id: pack
+        run: |
+          name="ffmpeg-9.1-${{ inputs.rev }}-windows-amd64"
+          src="$(ls btbn/artifacts/*.zip)"
+          mkdir -p dist
+          cp "$src" "dist/$name.zip"
+          {
+            echo "FFmpeg $FFMPEG_TAG 打上 FFmpeg master 的两个提交："
+            echo "  8876f61947 avcodec/aacenc: Use the right element type when restoring coefficients"
+            echo "  72844226eb avcodec/aacenc: bound the frame re-encode loop"
+            echo "用 https://github.com/BtbN/FFmpeg-Builds 提交 $BTBN_COMMIT 的 win64 gpl 编，"
+            echo "构建镜像 $BTBN_IMAGE，build.sh 改动见 windows/btbn-build.patch。"
+            echo "BtbN 原始包名：$(basename "$src")"
+            echo "构建：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > dist/BUILD-INFO-windows.txt
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/BUILD-INFO-windows.txt dist/SHA256SUMS
+          unzip -l "dist/$name.zip"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  verify:
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: 解包
+        run: |
+          mkdir new
+          unzip -q "dist/${{ needs.build.outputs.name }}.zip" -d new
+          dir="$(dirname "$(ls new/*/bin/ffmpeg.exe)")"
+          echo "NEW=$GITHUB_WORKSPACE/$dir/ffmpeg.exe" >> "$GITHUB_ENV"
+          "$GITHUB_WORKSPACE/$dir/ffmpeg.exe" -hide_banner -version
+      - name: 组件检查（镜坊 scripts/check-ffmpeg.sh）
+        run: sh tests/check-ffmpeg.sh "$NEW"
+      - name: AAC 死循环复现命令 10 秒内结束
+        run: |
+          FFMPEG="$NEW" sh tests/make-drums.sh
+          start=$(date +%s)
+          /usr/bin/timeout 10 "$NEW" -hide_banner -y -nostdin -loglevel error -i drums.wav -c:a aac -b:a 192k -ar 44100 -ac 1 out.m4a
+          echo "用了 $(( $(date +%s) - start )) 秒"
+          "$NEW" -hide_banner -i out.m4a -f null - 2>&1 | tail -2
+      - name: 对照：原来的 BtbN 9.1 构建（没有修复）
+        run: |
+          curl -fsSL -o old.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip
+          unzip -q old.zip -d old
+          old="$(ls old/*/bin/ffmpeg.exe)"
+          set +e
+          /usr/bin/timeout 10 "$old" -hide_banner -y -nostdin -loglevel error -i drums.wav -c:a aac -b:a 192k -ar 44100 -ac 1 old.m4a
+          rc=$?
+          set -e
+          if [ "$rc" = 124 ]; then echo "原来的构建 10 秒没编完（死循环），新构建修好了"; else echo "原来的构建退出码 $rc：在这台机器上没复现死循环"; fi
