@@ -27,6 +27,22 @@ libx264、libvpx、libdav1d、libmp3lame、libopus、libwebp、libass、libfreet
 
 Release 里附带：构建脚本 `build-ffmpeg-macos.sh`、两个补丁、打好补丁的 FFmpeg 源码包 `ffmpeg-9.1-r1-source.tar.gz`。依赖库的源码按构建脚本里固定的地址和校验值下载。
 
+## ffmpeg-9.1-r1-windows（Windows x64）
+
+Windows x64 的 ffmpeg.exe、ffprobe.exe（还有 ffplay.exe），FFmpeg 9.1，静态链接。源码和 macOS 那份一样：n9.1 打上同样两个 AAC 编码器补丁。
+
+### 怎么编的
+
+照搬 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 的 win64 gpl 构建，在本仓库的 GitHub Actions（`.github/workflows/windows.yml`）里编，提交、构建镜像都固定。和原样不同的地方：
+
+- FFmpeg 源码用 `n9.1` 标签，打上 `patches/` 里的两个补丁。
+- `windows/btbn-build.patch`：BtbN 的 `build.sh` 允许用 digest 固定构建镜像，并把补丁打到源码上。
+- BtbN 的 9.1 变体只是把源码分支换成 release/9.1，依赖和 configure 跟 `win64-gpl` 镜像相同，所以直接用公开的 `win64-gpl` 镜像。
+
+编完在 Windows 机器上验证：跑镜坊的组件检查（`tests/check-ffmpeg.sh`），并用 `tests/make-drums.sh` 生成的素材跑 AAC 死循环的复现命令，要求 10 秒内编完；原来的 BtbN 9.1 构建在同一台机器上会卡住。构建记录见 Release 里的 `BUILD-INFO-windows.txt`。
+
+重编：在 Actions 里手动运行 `windows`，填修订号；产物在 artifact 里，核对后再发 Release。
+
 ## 许可证
 
 FFmpeg 和这份构建按 GPL v3 分发，见 FFmpeg 源码包里的 COPYING.GPLv3、LICENSE.md。
